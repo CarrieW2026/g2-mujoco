@@ -391,7 +391,9 @@ def ensure_official_urdf() -> Path:
     fine = src / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf.xacro"
     fine.write_text(top.read_text().replace('collision_type="coarse"', 'collision_type="fine"'))
     URDF_SRC.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(ROOT / ".venv" / "bin" / "xacro"), str(fine), "-o", str(URDF_SRC)], check=True)
+    import sys
+    xacro = shutil.which("xacro", path=str(Path(sys.executable).parent)) or shutil.which("xacro")
+    subprocess.run([xacro, str(fine), "-o", str(URDF_SRC)], check=True)
     return URDF_SRC
 
 
