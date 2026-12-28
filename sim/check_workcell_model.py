@@ -503,6 +503,8 @@ def check_dest_box() -> None:
 
 
 def main() -> int:
+    if g2_model.LAYOUT != "revD":
+        raise SystemExit("check_workcell_model.py measures the options against the Rev D defaults: set LAYOUT=revD")
     hp, hb = g2_model.HOPPER, g2_model.HOPPER_BASE
     print(f"== G2_TOOL={g2_model.TOOL} G2_ARM={g2_model.ARM}")
 

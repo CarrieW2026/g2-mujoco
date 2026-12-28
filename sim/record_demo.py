@@ -354,6 +354,7 @@ def blend_cam(cur: mujoco.MjvCamera, preset, k: float) -> None:
 def main() -> int:
     plan = OUT / os.environ.get("PLAN_FILE", "bimanual_plan.json")
     doc = json.loads(plan.read_text())
+    g2_model.check_plan_layout(doc, plan.name)
     wps = doc["waypoints"]
     model, joints = build_visual_model()
     data = mujoco.MjData(model)

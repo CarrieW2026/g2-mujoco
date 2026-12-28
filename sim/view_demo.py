@@ -21,6 +21,7 @@ import mujoco  # noqa: E402
 import mujoco.viewer  # noqa: E402
 import numpy as np  # noqa: E402
 
+import g2_model  # noqa: E402
 import ik  # noqa: E402
 import record_demo as rd  # noqa: E402
 import replay  # noqa: E402
@@ -30,7 +31,10 @@ TRAIL = 300
 
 
 def main() -> int:
-    wps = json.loads((OUT / os.environ.get("PLAN_FILE", "bimanual_plan.json")).read_text())["waypoints"]
+    plan = OUT / os.environ.get("PLAN_FILE", "bimanual_plan.json")
+    doc = json.loads(plan.read_text())
+    g2_model.check_plan_layout(doc, plan.name)
+    wps = doc["waypoints"]
     model, joints = rd.build_visual_model()
     data = mujoco.MjData(model)
     chk = ik.Checker(model)

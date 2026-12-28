@@ -207,6 +207,7 @@ def main() -> int:
     tag = plan.stem.replace("waypoints_", "") + (f"_payload{PAYLOAD_KG:g}kg" if PAYLOAD_KG > 0 else "")
     doc = json.loads(plan.read_text())
     wps = doc["waypoints"]
+    g2_model.check_plan_layout(doc, plan.name)
     if doc.get("expected_end_effector", "omnipicker") != g2_model.TOOL:
         raise SystemExit(f"{plan.name} was planned for {doc.get('expected_end_effector')}, the model is built for "
                          f"{g2_model.TOOL}: set G2_TOOL (and G2_CAMERA) as for the planner")

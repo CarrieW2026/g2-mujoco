@@ -108,13 +108,37 @@ def _env_flag(name: str) -> bool:
     return value == "1"
 
 # ---- layout (inches) --------------------------------------------------------
-ROOM_DEFAULT = dict(w=192.0, d=160.0)
+# LAYOUT=revE (the default): drawing G1-LAY-001 Rev E (2026-12-17, lidar scan and tape): room 198.5 x 161.9,
+# hopper at the back wall, source bin 40 x 48 x 48 with its cutout on the robot side, start (107.6, 79.4) facing +y.
+# LAYOUT=revD: the earlier layout; the tracked Omnipicker plan (out/bimanual_plan.json) and plan_bimanual.py's
+# stations are written for it.
+LAYOUT = os.environ.get("LAYOUT", "revE")
+if LAYOUT not in ("revD", "revE"):
+    raise ValueError(f"LAYOUT must be revD or revE, got {LAYOUT!r}")
+REV_E = LAYOUT == "revE"
+
+
+def check_plan_layout(doc: dict, name: str) -> None:
+    """Refuse to replay or show a plan in another layout than it was planned in. Plans written before the
+    layout was recorded are Rev D."""
+    rev = doc.get("layout", {}).get("rev", "revD")
+    if rev != LAYOUT:
+        raise SystemExit(f"{name} was planned in layout {rev}, the model is built for {LAYOUT}: set LAYOUT={rev}")
+ROOM_DEFAULT = dict(w=198.5, d=161.9) if REV_E else dict(w=192.0, d=160.0)
 ROOM = dict(w=_env_float("ROOM_W_IN", ROOM_DEFAULT["w"]), d=_env_float("ROOM_D_IN", ROOM_DEFAULT["d"]))  # inside size
-ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get("G2_BASE_IN", "101.5,84").split(","))  # chassis centre
+START_POSE_DEFAULT = "107.6,79.4,90" if REV_E else "84,60,90"   # robot at start: x, y (in), heading (deg)
+ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get(
+    "G2_BASE_IN", "107.6,79.4" if REV_E else "101.5,84").split(","))  # chassis centre
 ROBOT_YAW_DEG = float(__import__("os").environ.get("G2_YAW_DEG", "90"))  # 0: chassis +x faces the bin; 90: faces +y
 
-HOPPER_BASE = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
-HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=_env_float("HOPPER_RIM_IN", 50), depth=13)
+if REV_E:   # Rev E: base and riser box from the lidar scan, drum size and rim from tape (12-10)
+    HOPPER_BASE = dict(x0=89.05, y0=124.0, w=45.9, d=29.6, h=28.2)
+    HOPPER = dict(cx=116.4, cy=140.1, inner_r=19, wall=0.157, rim=_env_float("HOPPER_RIM_IN", 50), depth=13,
+                  riser_half=(11.5, 9.9))     # riser box 23 W, front face at y 130.2
+else:
+    HOPPER_BASE = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
+    HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=_env_float("HOPPER_RIM_IN", 50), depth=13,
+                  riser_half=(10.0, 10.0))
 FRAME_TOP_IN = 63.0                # frame-top height, still to be measured
 # Frame over the hopper: geometry unmeasured. Default 0 = nothing overhead on the robot's
 # approach side (the bimanual pour needs that). FRAME_SLAB_IN=1 models a solid ceiling
@@ -143,8 +167,12 @@ JIB_POST_CORNERS = {"front_right": -1.0, "rear_right": 1.0}    # sign of the pos
 JIB = dict(
     on=_env_flag("HOPPER_JIB"),
     corner=os.environ.get("JIB_POST_CORNER", "front_right"),   # not settled: front right or rear right
-    post_dx=_env_float("JIB_POST_DX_IN", 19.0),      # post axis from the drum centre, to the right (+x)
-    post_dy=_env_float("JIB_POST_DY_IN", 15.0),      # and to the front or the rear, by `corner`
+    # post axis from the drum centre, to the right (+x), and to the front or the rear by `corner`. Rev D: 1 in
+    # inside the base's right edge and 2.5 in inside its front and rear edges. Rev E keeps those insets on its
+    # base, where the drum is not centred: 17.55 right, 13.6 to the front, 11.0 to the rear (still estimates)
+    post_dx=_env_float("JIB_POST_DX_IN", 17.55 if REV_E else 19.0),
+    post_dy=_env_float("JIB_POST_DY_IN", 13.6 if REV_E else 15.0),        # to the front (and the rear on Rev D)
+    post_dy_rear=_env_float("JIB_POST_DY_REAR_IN", 11.0 if REV_E else _env_float("JIB_POST_DY_IN", 15.0)),
     post_dia=_env_float("JIB_POST_DIA_IN", 2.0),
     post_top=_env_float("JIB_POST_TOP_IN", 11.0),    # post top above the rim (with the thin rod on top of it)
     arm_joint=_env_float("JIB_ARM_JOINT_IN", 3.5),   # arm centre line above the rim at the post
@@ -158,10 +186,10 @@ if JIB["corner"] not in JIB_POST_CORNERS:
     raise ValueError(f"JIB_POST_CORNER must be one of {sorted(JIB_POST_CORNERS)}, got {JIB['corner']!r}")
 BAIL_GEOM_PREFIX = "hopper_bail_"
 JIB_GEOM_PREFIX = "hopper_jib_"
-BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "30"))
-BIN_FACE_X_IN = 132.0      # outside face of the wall that faces the bin station (the w wall)
-BIN_MID_Y_IN = 64.0        # middle of the bin along y
-BIN_FOOTPRINT_DEFAULT = (48.0, 48.0)
+BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "48" if REV_E else "30"))
+BIN_FACE_X_IN = 157.2 if REV_E else 132.0      # outside face of the wall that faces the bin station (the w wall)
+BIN_MID_Y_IN = 52.8 + 24.0 if REV_E else 64.0  # middle of the bin along y
+BIN_FOOTPRINT_DEFAULT = (40.0, 48.0) if REV_E else (48.0, 48.0)
 
 
 def bin_footprint(w: float, d: float) -> dict:
@@ -179,10 +207,12 @@ SOURCE_BIN = dict(**bin_footprint(_env_float("BIN_W_IN", BIN_FOOTPRINT_DEFAULT[0
 # measured. With w = 0 (the default) the wall is one box, as before.
 BIN_WALLS = ("w", "e", "s", "n")      # -x, +x, -y, +y; the bin station faces the w wall
 BIN_CUTOUT = dict(
-    w=_env_float("BIN_CUTOUT_W_IN", 0.0),          # width of the opening along the wall; 0 = no cutout
-    sill=_env_float("BIN_CUTOUT_SILL_IN", 24.0),   # lower edge of the opening above the room floor
+    # Rev E (tape 12-17): 28 7/8 wide, 11 1/2 down from the 48 in rim (sill 36.5), its -y edge 10.35 in from the
+    # bin's outside -y face, so its centre is 0.79 in toward +y from the wall's middle
+    w=_env_float("BIN_CUTOUT_W_IN", 28.875 if REV_E else 0.0),   # width of the opening along the wall; 0 = no cutout
+    sill=_env_float("BIN_CUTOUT_SILL_IN", 36.5 if REV_E else 24.0),   # lower edge of the opening above the room floor
     side=os.environ.get("BIN_CUTOUT_SIDE", "w"),   # which wall
-    x=_env_float("BIN_CUTOUT_X_IN", 0.0),          # centre of the opening from the wall's middle: toward +y
+    x=_env_float("BIN_CUTOUT_X_IN", 0.79 if REV_E else 0.0),   # centre of the opening from the wall's middle: toward +y
 )                                                  # on the w and e walls, toward +x on the s and n walls
 BIN_WALL_GEOM_PREFIX = "bin_wall_"
 
@@ -800,7 +830,8 @@ def jib_points() -> dict[str, np.ndarray]:
     """Key points of the jib in the room frame (inches): post foot and top on its axis, and the arm's
     centre line at the post axis and above the drum centre (the arm runs on past both, see _add_jib)."""
     hp, j = HOPPER, JIB
-    post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * j["post_dy"]])
+    dy = j["post_dy"] if j["corner"] == "front_right" else j["post_dy_rear"]
+    post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * dy])
     return dict(post_foot=np.array([*post, HOPPER_BASE["h"]]), post_top=np.array([*post, hp["rim"] + j["post_top"]]),
                 arm_joint=np.array([*post, hp["rim"] + j["arm_joint"]]),
                 arm_tip=np.array([hp["cx"], hp["cy"], hp["rim"] + j["arm_tip"]]))
@@ -896,7 +927,7 @@ def _add_hopper(wb, steel) -> None:
     # pedestal between the base top and the hopper bottom (treated as solid)
     _box(wb, "hopper_pedestal",
          [hp["cx"] * IN, hp["cy"] * IN, (hb["h"] + bottom_in) / 2 * IN],
-         [10 * IN, 10 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
+         [hp["riser_half"][0] * IN, hp["riser_half"][1] * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
     floor_g = wb.add_geom()
     floor_g.name = "hopper_floor"
     floor_g.type = mujoco.mjtGeom.mjGEOM_CYLINDER

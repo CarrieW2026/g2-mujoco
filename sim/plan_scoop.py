@@ -52,7 +52,7 @@ OUT = ROOT / "out"
 IN = g2_model.IN
 
 # chassis poses (x in, y in, yaw deg), room frame of the layout drawing
-START = tuple(float(v) for v in os.environ.get("START_POSE_IN", "84,60,90").split(","))   # in, in, deg: the robot's reset place
+START = tuple(float(v) for v in os.environ.get("START_POSE_IN", g2_model.START_POSE_DEFAULT).split(","))   # in, in, deg: the robot's reset place
 BACKOFF = 0.55                 # m the chassis backs away from the bin station before it turns
 SOLVE_SPARE = (1.5, 0.012)     # deg, m: see plan()
 CHAIN_MARGIN = 0.015           # m, the planner's own waypoints are solved with this much to spare on every clearance
@@ -796,7 +796,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         workcell=dict(bin_height_in=rig.bin_height_in, bail=bool(rig.bail_geoms), jib=rig.jib_corner is not None,
                       jib_corner=rig.jib_corner, also_checked_with_jib_corner=other.jib_corner if other else None,
                       model={n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")}),
-        layout=dict(measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
+        layout=dict(rev=g2_model.LAYOUT, measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
                     stations_in_deg=dict(start=START, bin=pose_in(station), bin_backoff=pose_in(back), hopper_standoff=pose_in(standoff),
                                          **{f"hopper_dock{tag}": pose_in(d) for (tag, _, _), d in zip(pours, docks)}),
                     assumed=dict(bin_height_in=rig.bin_height_in, product_surface_below_rim_m=round(

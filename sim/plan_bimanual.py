@@ -302,6 +302,8 @@ def relative_move(qa: dict[str, float], qb: dict[str, float]) -> dict:
 
 
 def main() -> int:
+    if g2_model.LAYOUT != "revD":
+        raise SystemExit("plan_bimanual.py's stations are written for the Rev D layout: set LAYOUT=revD")
     chk = ik.Checker(g2_model.build_model())
     fixed_static = {**HEAD, ik.GRIP_L: GRIP, ik.GRIP_R: GRIP}
     # seed from the robot's own reset pose: START then sits near it (the IK is regularised toward the seed)
@@ -457,7 +459,7 @@ def main() -> int:
                           xacro=f"robots/genie/g2/g2_{g2_model.ARM}_omnipicker.urdf.xacro", collision_type="fine"),
         units=dict(joints="rad", base_x_y="m (world, room origin)", base_yaw="rad",
                    gripper="omnipicker -0.785 open .. 0 closed"),
-        layout=dict(measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
+        layout=dict(rev=g2_model.LAYOUT, measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
                     stations_in_deg=dict(start=START, bin=BIN_STATION, bin_backoff=BIN_BACKOFF,
                                          turn_point=TURN_POINT, hopper_standoff=HOP_STANDOFF, hopper_dock=HOP_DOCK,
                                          home_return=HOME_TURN),
