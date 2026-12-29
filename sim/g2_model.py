@@ -13,6 +13,10 @@ End effector, by environment variable:
                               (G2/cad/broccoli_scoop/revf2/out/proxy/<A|B>_m10/collision_proxy.json)
     G2_CAMERA=forearm         also attach the forearm camera and its bracket to arm_*_link5
                               (G2/cad/camera_forearm/out/bracket); only with a scoop
+    G2_CAMERA=flange          the stacked camera mount instead: arm flange -> camera plate with mast and
+                              camera -> scoop adapter -> scoop, on both arms (G2/cad/camera_mount/revc1/out).
+                              The scoop, its mass, tcp_* and bowl_* sit one plate thickness further along
+                              the tool axis; only with a scoop. See FLANGE_MOUNT below
     G2_CAD_DIR=<path>         where G2/cad is, when it is not next to sim/ (a git worktree finds
                               the main checkout's through the sim/official link)
 The scoop and camera shapes, poses and masses are read from those CAD outputs at build time.
@@ -43,12 +47,28 @@ Workcell options, by environment variable (defaults: today's workcell, nothing a
     DEST_BOX_X_IN, DEST_BOX_Y_IN       its centre (default: where the drum centre is)
     DEST_PLATFORM_W_IN, DEST_PLATFORM_D_IN   size of the platform, centred under the carton (DEST_BOX)
     ROOM_W_IN=192, ROOM_D_IN=160       inside size of the room along x and along y (ROOM)
-BAIL, JIB, HOPPER, SOURCE_BIN, BIN_CUTOUT, DEST_BOX and ROOM are plain dicts read by build_model(), so a script
-can also change a value and build again. dest_opening() describes the opening to dump into, the same way for
+    HOPPER_BASE_X_IN, HOPPER_BASE_Y_IN   lower-left corner of the hopper base; HOPPER_BASE_W_IN, HOPPER_BASE_D_IN,
+                              HOPPER_BASE_H_IN its size along x and y and the height of its top (HOPPER_BASE)
+    HOPPER_X_IN, HOPPER_Y_IN  centre of the hopper drum; HOPPER_ID_IN its inside diameter, HOPPER_WALL_IN its wall,
+                              HOPPER_DEPTH_IN rim down to the underside of its bottom plate (HOPPER)
+    HOPPER_RISER_W_IN         the block between the base top and the drum: its width along x, centred on the drum;
+    HOPPER_RISER_FRONT_Y_IN, HOPPER_RISER_REAR_Y_IN   its front (-y) and rear face (HOPPER_RISER; default: 20 in
+                              square under the drum centre). It reaches from the base top to the drum's underside
+    BIN_FACE_X_IN=132         outside face of the bin wall that faces the bin station (the w wall)
+    BIN_MID_Y_IN=64           middle of the bin along y; BIN_WALL_IN=0.5 its wall thickness
+    BIN_YAW_DEG=0             the bin turned by this angle (counter-clockwise from above) about the middle of the
+                              w wall's outside face. For checking a plan against a bin that does not stand square:
+                              the planner's own numbers (scoop_skill.Rig) take the bin as square
+    JIB_POST_DY_REAR_IN       the post's offset to the rear when it stands on the rear right corner (default:
+                              JIB_POST_DY_IN, the same as to the front)
+BAIL, JIB, HOPPER, HOPPER_BASE, HOPPER_RISER, SOURCE_BIN, BIN_CUTOUT, DEST_BOX and ROOM are plain dicts read by
+build_model(), so a script can also change a value and build again. cell_options() lists those of them that are
+not as built in, for a plan's workcell block; cell_error() says why a plan's block does not suit this model. dest_opening() describes the opening to dump into, the same way for
 the hopper and the carton; layout_options() lists what is not at its default, for a plan's layout block.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -78,10 +98,49 @@ if TOOL != "omnipicker" and TOOL not in REVF2_TOOLS and not _TOOL_RE:
                      f"reve_s125, got {TOOL!r}")
 HAS_GRIPPER = TOOL == "omnipicker"
 CAMERA = os.environ.get("G2_CAMERA", "")
-if CAMERA not in ("", "forearm"):
-    raise ValueError(f"G2_CAMERA must be unset or forearm, got {CAMERA!r}")
+if CAMERA not in ("", "forearm", "flange"):
+    raise ValueError(f"G2_CAMERA must be unset, forearm or flange, got {CAMERA!r}")
 if CAMERA and HAS_GRIPPER:
-    raise ValueError("G2_CAMERA=forearm needs a scoop tool (G2_TOOL=reve_...): the Omnipicker model keeps its own camera")
+    raise ValueError(f"G2_CAMERA={CAMERA} needs a scoop tool (G2_TOOL=reve_...): the Omnipicker model keeps its own camera")
+CAMERA_OPTIONS = ("none", "forearm", "flange")     # what a plan's "camera" field may say; "none" = G2_CAMERA unset
+
+
+def plan_camera_error(doc: dict) -> str | None:
+    """Why a plan cannot be used in this model as far as the camera option goes, or None when it can.
+
+    A plan is made for one G2_CAMERA and says so in its `camera` field. With the flange mount the scoop
+    sits one plate thickness further out, so a plan made without it reaches that much too far in a model
+    (or on a robot) that has it, and the other way round. A plan with no `camera` field (the Omnipicker
+    plan, earlier scoop plans) was made without the plate and is taken as such: it is used with G2_CAMERA
+    unset or forearm, and refused with flange. A flange plan also states its plate thickness
+    (`camera_plate_m`), which must be the model's; a plan made without the plate must not carry one."""
+    here = CAMERA or "none"
+    made = doc.get("camera")
+    if made is None:
+        if "camera_plate_m" in doc:
+            return ("the plan names no camera option but carries a camera plate thickness (camera_plate_m "
+                    f"{doc['camera_plate_m']!r}): the two do not belong together")
+        return (None if here != "flange" else
+                "the plan does not name a camera option, so it was made without the camera plate; the model is "
+                "built with G2_CAMERA=flange, where the scoops sit one plate thickness further out")
+    if made not in CAMERA_OPTIONS:
+        return f"the plan names an unknown camera option {made!r}"
+    if made != here:
+        return (f"the plan was made with G2_CAMERA={made}, the model is built with G2_CAMERA={here}: set G2_CAMERA "
+                "as for the planner")
+    # the plate the plan was made with must be the model's: the scoops sit that far further out
+    plate = doc.get("camera_plate_m")
+    if made != "flange":
+        return None if plate is None else (f"the plan was made with G2_CAMERA={made} but carries a camera plate "
+                                           f"thickness (camera_plate_m {plate!r}): the two do not belong together")
+    mine = flange_mount()["plate_t_m"]
+    number = isinstance(plate, (int, float)) and not isinstance(plate, bool) and np.isfinite(plate)
+    if not number or abs(plate - mine) > 1e-6:
+        return (f"the plan's camera plate (camera_plate_m {plate!r}) is not the model's ({mine:g} m): the scoops "
+                "sit one plate thickness further out, so plan again with this model")
+    return None
+
+
 # official top-level xacro: with the Omnipicker, or the arm alone (no gripper, no wrist camera)
 XACRO_VARIANT = "omnipicker" if HAS_GRIPPER else "no_gripper"
 URDF_SRC = BUILD / "official" / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf"
@@ -89,6 +148,23 @@ URDF_SRC = BUILD / "official" / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf"
 TOOL_GEOM_PREFIX = "tool_"
 CAMERA_GEOM_PREFIX = "fcam_"
 CAMERA_SLAB_M = 0.035      # the bracket is cut into convex slabs this long along the forearm
+# G2_CAMERA=flange: the camera mount stacked between the arm flange and the scoop adapter. Its collision
+# pieces are fmnt_<side>_<piece>_<i> on arm_<side>_end_link, in three separately named kinds:
+#   plate  the printed camera plate with its mast (one part), cut into convex slabs along the mast
+#   head   the cradle with the camera in it: the slide-on cradle with its cap around the housing box,
+#          the larger of the two cradle versions (the camera is not measured yet)
+#   plug   the room a right-angle plug needs behind the camera (two boxes: the plug, then the cable going down)
+MOUNT_GEOM_PREFIX = "fmnt_"
+MOUNT_PIECES = ("plate", "head", "plug")
+FLANGE_MOUNT = dict(
+    rev="revc1",                  # folder under G2/cad/camera_mount; its out/ is read at build time
+    # the plate with mast is cut into convex pieces at these distances from the tool axis along the mast
+    # (mm): the disc, the neck, the foot of the bar, the straight bar, and six for the head seat. Each
+    # piece's hull then stands at most 2 mm outside the part's own cross-sections (check_tool_model.py)
+    cuts_mm=(34.0, 43.0, 64.0, 172.0, 178.0, 184.0, 190.0, 196.0, 202.0),
+    head_parts=("cradle", "cap", "ref_housing"),     # STLs whose common hull is the head
+    plug_points=("gate_cable_ra_r.npz", "plug_body"),  # the right-angle plug body, points in the mount's frame
+)
 # Official TCP note: the URDF no longer has a gripper centre link and asks downstream
 # code to offset from gripper_<side>_base_link; Genie Sim configs place the grasp
 # centre ~0.13 m past the end-effector mount, i.e. ~0.131 m from gripper_r_base_link.
@@ -132,13 +208,32 @@ ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get(
 ROBOT_YAW_DEG = float(__import__("os").environ.get("G2_YAW_DEG", "90"))  # 0: chassis +x faces the bin; 90: faces +y
 
 if REV_E:   # Rev E: base and riser box from the lidar scan, drum size and rim from tape (12-10)
-    HOPPER_BASE = dict(x0=89.05, y0=124.0, w=45.9, d=29.6, h=28.2)
-    HOPPER = dict(cx=116.4, cy=140.1, inner_r=19, wall=0.157, rim=_env_float("HOPPER_RIM_IN", 50), depth=13,
-                  riser_half=(11.5, 9.9))     # riser box 23 W, front face at y 130.2
+    HOPPER_BASE_DEFAULT = dict(x0=89.05, y0=124.0, w=45.9, d=29.6, h=28.2)
+    HOPPER_DEFAULT = dict(cx=116.4, cy=140.1, inner_r=19, wall=0.157, rim=50.0, depth=13)
+    HOPPER_RISER_DEFAULT = dict(w=23.0, front=130.2, rear=150.0)   # riser box 23 W, drum centre -9.9 / +9.9 in y
 else:
-    HOPPER_BASE = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
-    HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=_env_float("HOPPER_RIM_IN", 50), depth=13,
-                  riser_half=(10.0, 10.0))
+    HOPPER_BASE_DEFAULT = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
+    HOPPER_DEFAULT = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=50.0, depth=13)
+    HOPPER_RISER_DEFAULT = dict(w=20, front=None, rear=None)     # the block between base top and drum (see _add_hopper)
+
+
+def _env_over(default: dict, names: dict, scale: dict | None = None) -> dict:
+    """`default` with the entries replaced whose environment variable (names: key -> variable) is set. A value
+    that is not set stays the very object of the default, so a model built without the variable is the same to
+    the last bit, and so is everything a plan writes of it. scale: key -> factor on the variable's value."""
+    out = dict(default)
+    for key, var in names.items():
+        if var in os.environ:
+            out[key] = float(os.environ[var]) * (scale or {}).get(key, 1.0)
+    return out
+
+
+HOPPER_BASE = _env_over(HOPPER_BASE_DEFAULT, dict(x0="HOPPER_BASE_X_IN", y0="HOPPER_BASE_Y_IN", w="HOPPER_BASE_W_IN",
+                                                  d="HOPPER_BASE_D_IN", h="HOPPER_BASE_H_IN"))
+HOPPER = _env_over(HOPPER_DEFAULT, dict(cx="HOPPER_X_IN", cy="HOPPER_Y_IN", inner_r="HOPPER_ID_IN", wall="HOPPER_WALL_IN",
+                                        rim="HOPPER_RIM_IN", depth="HOPPER_DEPTH_IN"), dict(inner_r=0.5))
+HOPPER_RISER = _env_over(HOPPER_RISER_DEFAULT, dict(w="HOPPER_RISER_W_IN", front="HOPPER_RISER_FRONT_Y_IN",
+                                                    rear="HOPPER_RISER_REAR_Y_IN"))
 FRAME_TOP_IN = 63.0                # frame-top height, still to be measured
 # Frame over the hopper: geometry unmeasured. Default 0 = nothing overhead on the robot's
 # approach side (the bimanual pour needs that). FRAME_SLAB_IN=1 models a solid ceiling
@@ -171,8 +266,9 @@ JIB = dict(
     # inside the base's right edge and 2.5 in inside its front and rear edges. Rev E keeps those insets on its
     # base, where the drum is not centred: 17.55 right, 13.6 to the front, 11.0 to the rear (still estimates)
     post_dx=_env_float("JIB_POST_DX_IN", 17.55 if REV_E else 19.0),
-    post_dy=_env_float("JIB_POST_DY_IN", 13.6 if REV_E else 15.0),        # to the front (and the rear on Rev D)
-    post_dy_rear=_env_float("JIB_POST_DY_REAR_IN", 11.0 if REV_E else _env_float("JIB_POST_DY_IN", 15.0)),
+    post_dy=_env_float("JIB_POST_DY_IN", 13.6 if REV_E else 15.0),
+    **({"post_dy_rear": _env_float("JIB_POST_DY_REAR_IN", 11.0)}   # to the rear, when that is not the same
+       if REV_E or "JIB_POST_DY_REAR_IN" in os.environ else {}),
     post_dia=_env_float("JIB_POST_DIA_IN", 2.0),
     post_top=_env_float("JIB_POST_TOP_IN", 11.0),    # post top above the rim (with the thin rod on top of it)
     arm_joint=_env_float("JIB_ARM_JOINT_IN", 3.5),   # arm centre line above the rim at the post
@@ -187,8 +283,9 @@ if JIB["corner"] not in JIB_POST_CORNERS:
 BAIL_GEOM_PREFIX = "hopper_bail_"
 JIB_GEOM_PREFIX = "hopper_jib_"
 BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "48" if REV_E else "30"))
-BIN_FACE_X_IN = 157.2 if REV_E else 132.0      # outside face of the wall that faces the bin station (the w wall)
-BIN_MID_Y_IN = 52.8 + 24.0 if REV_E else 64.0  # middle of the bin along y
+BIN_FACE_X_DEFAULT, BIN_MID_Y_DEFAULT, BIN_WALL_DEFAULT = (157.2, 52.8 + 24.0, 0.5) if REV_E else (132.0, 64.0, 0.5)
+BIN_FACE_X_IN = _env_float("BIN_FACE_X_IN", BIN_FACE_X_DEFAULT)    # outside face of the wall that faces the bin station (the w wall)
+BIN_MID_Y_IN = _env_float("BIN_MID_Y_IN", BIN_MID_Y_DEFAULT)       # middle of the bin along y
 BIN_FOOTPRINT_DEFAULT = (40.0, 48.0) if REV_E else (48.0, 48.0)
 
 
@@ -202,7 +299,8 @@ def bin_footprint(w: float, d: float) -> dict:
 
 SOURCE_BIN = dict(**bin_footprint(_env_float("BIN_W_IN", BIN_FOOTPRINT_DEFAULT[0]),
                                   _env_float("BIN_D_IN", BIN_FOOTPRINT_DEFAULT[1])),
-                  h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
+                  h=BIN_HEIGHT_IN, wall=_env_float("BIN_WALL_IN", BIN_WALL_DEFAULT),  # height TBD
+                  **({"yaw_deg": float(os.environ["BIN_YAW_DEG"])} if "BIN_YAW_DEG" in os.environ else {}))
 # Access cutout in one wall of the source bin: a notch open to the rim. Size and place are not
 # measured. With w = 0 (the default) the wall is one box, as before.
 BIN_WALLS = ("w", "e", "s", "n")      # -x, +x, -y, +y; the bin station faces the w wall
@@ -390,6 +488,48 @@ def layout_options() -> dict:
     return out
 
 
+CELL_DICTS = dict(HOPPER=HOPPER_DEFAULT, HOPPER_BASE=HOPPER_BASE_DEFAULT, HOPPER_RISER=HOPPER_RISER_DEFAULT,
+                  ROOM=ROOM_DEFAULT)      # what a plan's workcell block names only when it is not as built in
+
+
+def cell_options() -> dict:
+    """The dicts of CELL_DICTS that are not as built in, by name, for the `model` entry of a plan's workcell
+    block; {} in the built-in cell (a plan made there is written as before). The bin (SOURCE_BIN, BIN_CUTOUT) and
+    the carton are always in that block, what is above the hopper in the plan's layout block."""
+    here = globals()
+    return {name: dict(here[name]) for name, default in CELL_DICTS.items() if here[name] != default}
+
+
+def apply_plan_cell(cell: dict, layout: dict | None = None) -> None:
+    """Make the module's workcell the one a scoop plan was made in (its `workcell` and `layout` blocks), whatever
+    the environment says: bin, cutout, carton, hopper, base, riser, room, and the sizes of bail and jib. A dict the
+    plan does not name is put back as built in, with one exception: a plan made before CELL_DICTS were written
+    names no hopper, and its hopper rim (HOPPER_RIM_IN, the one hopper option of that time) stays as set."""
+    here = globals()
+    SOURCE_BIN["h"] = float(cell["bin_height_in"])
+    BAIL["on"], JIB["on"] = bool(cell["bail"]), bool(cell["jib"])
+    JIB["corner"] = cell.get("jib_corner") or JIB["corner"]
+    named = cell.get("model", {})
+    for name, default in CELL_DICTS.items():
+        if name not in named:
+            keep = {"rim": HOPPER["rim"]} if name == "HOPPER" else {}
+            here[name].clear()
+            here[name].update({**default, **keep})
+    if "SOURCE_BIN" in named:
+        SOURCE_BIN.pop("yaw_deg", None)        # a plan is made for a square bin unless it says otherwise
+    for name, values in named.items():
+        if name not in CELL_DICTS and name not in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX"):
+            raise ValueError(f"the plan's workcell names {name!r}, which this model does not know")
+        here[name].update(values)
+    over = (layout or {}).get("hopper_overhead_in") or {}
+    for part, target in (("bail", BAIL), ("jib", JIB)):
+        if part in over:
+            if part == "jib":
+                JIB.pop("post_dy_rear", None)
+            target.update({k: v for k, v in over[part].items() if k != "corner"})
+    check_layout()
+
+
 dest_box()          # a DEST=box that cannot be built fails here, at import
 check_layout()
 
@@ -533,14 +673,45 @@ def tool_proxy_path(side: str = "r") -> Path:
 
 def load_tool_proxy(side: str = "r") -> dict:
     """The proxy file of the scoop on arm `side`, checked for the frame and units this module assumes.
-    Every file is written for the right arm; tool_left_map() carries it to the left one."""
+    Every file is written for the right arm; tool_left_map() carries it to the left one.
+
+    With G2_CAMERA=flange the document returned is the scoop where it sits on the camera plate: every
+    position in it (collision pieces, the tcp block, the centres of mass) is one plate thickness further
+    along the tool axis than in the file, and `camera_plate` says so. tool_tcp(), bowl_frame() and every
+    other reader of the document therefore get the moved values."""
     path = tool_proxy_path(side)
     if not path.exists():
         raise FileNotFoundError(f"G2_TOOL={TOOL}: {path} not found")
     doc = json.loads(path.read_text())
     if doc.get("frame") != "arm_r_end_link" or doc.get("units") != "m":
         raise ValueError(f"{path}: expected frame arm_r_end_link in m, got {doc.get('frame')!r} in {doc.get('units')!r}")
+    if CAMERA == "flange":
+        _move_tool_doc(doc, flange_mount()["plate_t_m"])
     return doc
+
+
+def _move_tool_doc(doc: dict, t: float) -> None:
+    """Move every position of a scoop proxy document t metres along the tool axis (+z of the end link, the
+    file's frame): the scoop on a camera plate of thickness t. The flange face and the wrist centre are
+    the robot's and stay."""
+    if "+z out of the flange along the tool axis" not in doc.get("frame_note", ""):
+        raise ValueError(f"cannot move the scoop along the tool axis: frame_note = {doc.get('frame_note')!r}")
+    shift = np.array([0.0, 0.0, float(t)])
+    move = lambda v: (np.asarray(v, float) + shift).round(9).tolist()  # noqa: E731
+    for piece in doc["pieces"]:
+        for key in ("vertices_m", "aabb_min_m", "aabb_max_m", "centroid_m"):
+            if key in piece:
+                piece[key] = move(piece[key])
+    for value in doc["tcp"].values():
+        if isinstance(value, dict) and "xyz_m" in value:
+            value["xyz_m"] = move(value["xyz_m"])
+    pay = doc["payload_for_the_sim"]
+    for key in ("tool_com_m", "struck_centroid_m"):
+        if key in pay:
+            pay[key] = move(pay[key])
+    pay.pop("tool_com_G_mm", None)          # the scoop CAD's own frame: not moved, so not passed on
+    doc["camera_plate"] = dict(thickness_m=float(t), note="every position in this document is moved this far along "
+                               "the tool axis (+z) from the file: the scoop sits on the camera plate")
 
 
 def tool_left_map(doc: dict) -> np.ndarray:
@@ -736,9 +907,9 @@ def load_camera_parts() -> tuple[dict, list[tuple[dict, np.ndarray]]]:
                  for p in man["parts"]]
 
 
-def _clip_z(poly: np.ndarray, z: float, keep_above: bool) -> np.ndarray:
-    """Clip a convex polygon (n x 3) by the plane z = const, keeping one side."""
-    d = (poly[:, 2] - z) * (1.0 if keep_above else -1.0)
+def _clip_z(poly: np.ndarray, z: float, keep_above: bool, axis: int = 2) -> np.ndarray:
+    """Clip a convex polygon (n x 3) by the plane z = const (or that of another axis), keeping one side."""
+    d = (poly[:, axis] - z) * (1.0 if keep_above else -1.0)
     out = []
     for i in range(len(poly)):
         j = (i + 1) % len(poly)
@@ -749,19 +920,23 @@ def _clip_z(poly: np.ndarray, z: float, keep_above: bool) -> np.ndarray:
     return np.array(out).reshape(-1, 3)
 
 
-def _slabs(stl: Path) -> list[np.ndarray]:
+def _slabs(stl: Path, axis: int = 2, cuts_mm: tuple[float, ...] | None = None) -> list[np.ndarray]:
     """Cut a mesh (mm) into slabs along z (the forearm axis); returns each slab's points in metres.
-    Their hulls together cover the part, and follow an L-shaped bracket far closer than one hull."""
+    Their hulls together cover the part, and follow an L-shaped bracket far closer than one hull.
+    `axis` and `cuts_mm`: cut along another axis of the file, at these places instead of evenly."""
     import trimesh
 
     tris = np.asarray(trimesh.load(stl, force="mesh").triangles, float)
-    z0, z1 = tris[:, :, 2].min(), tris[:, :, 2].max()
-    n = max(1, int(np.ceil((z1 - z0) / (CAMERA_SLAB_M * 1e3) - 1e-9)))
-    edges = np.linspace(z0, z1, n + 1)
+    z0, z1 = tris[:, :, axis].min(), tris[:, :, axis].max()
+    if cuts_mm is None:
+        n = max(1, int(np.ceil((z1 - z0) / (CAMERA_SLAB_M * 1e3) - 1e-9)))
+        edges = np.linspace(z0, z1, n + 1)
+    else:
+        edges = np.array([z0, *sorted(c for c in cuts_mm if z0 < c < z1), z1])
     out = []
     for a, b in zip(edges[:-1], edges[1:]):
-        pts = [_clip_z(_clip_z(t, a, True), b, False) for t in tris
-               if t[:, 2].max() >= a and t[:, 2].min() <= b]
+        pts = [_clip_z(_clip_z(t, a, True, axis), b, False, axis) for t in tris
+               if t[:, axis].max() >= a and t[:, axis].min() <= b]
         V = np.unique(np.round(np.vstack([p for p in pts if len(p)]), 6), axis=0) if pts else np.zeros((0, 3))
         if len(V) >= 4 and np.ptp(V, axis=0).min() > 1e-6:
             out.append(V * 1e-3)
@@ -786,6 +961,187 @@ def _add_forearm_cameras(spec: mujoco.MjSpec) -> None:
             com, unit_inertia = _solid_inertia(pieces)
             mass = float(part["mass_g"]) * 1e-3
             _add_inertial(l5, f"fcam_{side}_{part['name']}", mass, com, mass * unit_inertia)
+
+
+# ---- G2_CAMERA=flange: the camera mount stacked on the flange (read from the CAD outputs) --------------
+def flange_mount_dir() -> Path:
+    """The out/ folder of the camera mount revision the model uses."""
+    return cad_dir() / "camera_mount" / FLANGE_MOUNT["rev"] / "out"
+
+
+def plate_thickness_from_mast(stl: Path, flange_z_mm: float) -> float:
+    """Thickness (mm) of the camera plate measured on the part itself: between the flat face that lies on
+    the arm flange and the flat face the scoop adapter lies on. Both are normal to the tool axis (z of the
+    file) and are searched inside the bolt circle's neighbourhood (within 27 mm of the tool axis); the
+    rear one is the face at the flange plane, the front one the largest flat area that looks forward."""
+    import trimesh
+
+    mesh = trimesh.load(stl, force="mesh")
+    tri, normal, area = np.asarray(mesh.triangles), np.asarray(mesh.face_normals), np.asarray(mesh.area_faces)
+    centre = tri.mean(axis=1)
+    near = np.hypot(centre[:, 0], centre[:, 1]) < 27.0
+    back = near & (normal[:, 2] < -0.999) & (np.abs(centre[:, 2] - flange_z_mm) < 1e-3)
+    if area[back].sum() < 500.0:
+        raise ValueError(f"{stl}: no flat face on the flange plane z = {flange_z_mm}")
+    front = near & (normal[:, 2] > 0.999)
+    levels = np.round(centre[front, 2], 3)
+    best = max(np.unique(levels), key=lambda z: area[front][levels == z].sum())
+    return float(best - flange_z_mm)
+
+
+@functools.lru_cache(maxsize=None)
+def _flange_mount(folder: str) -> dict:
+    out = Path(folder)
+    man = json.loads((out / "parts" / "manifest.json").read_text())
+    frame = man.get("frame", "")
+    m = re.search(r"flange face z = (-?\d+(?:\.\d+)?)", frame)
+    if not m or "+z tool axis" not in frame or "+x bowl opening side" not in frame or not man.get("units", "").startswith("mm"):
+        raise ValueError(f"{out / 'parts' / 'manifest.json'}: expected the scoop CAD frame G (+z tool axis, +x bowl "
+                         f"opening side, flange face z = ...) in mm, got frame {frame!r}, units {man.get('units')!r}")
+    flange_z = float(m.group(1))
+    if not np.allclose(_mount_to_end_link(np.array([man["camera_centre_G"]], float), flange_z)[0],
+                       np.array(man["camera_centre_E"], float) * 1e-3, atol=1e-6):
+        raise ValueError(f"{out}: the manifest's camera centre in G and in E do not agree with p_E = (-y_G, x_G, z_G - flange z)")
+    measured = plate_thickness_from_mast(out / "parts" / "mast.stl", flange_z)
+    stated = man.get("stack", {}).get("plate_t")
+    if stated is not None and abs(float(stated) - measured) > 0.05:
+        raise ValueError(f"{out}: the manifest says a {stated} mm plate, the mast's own faces are {measured:.3f} mm apart")
+    return dict(folder=out, manifest=man, flange_z_mm=flange_z, plate_t_measured_mm=measured,
+                plate_t_m=(float(stated) if stated is not None else measured) * 1e-3)
+
+
+def flange_mount() -> dict:
+    """The camera mount's CAD outputs: its manifest, the flange plane of its frame, and the plate thickness
+    (plate_t_m: the manifest's stack.plate_t, or, for a manifest without it, the distance between the
+    part's two clamped faces; when both exist they must agree within 0.05 mm)."""
+    return _flange_mount(str(flange_mount_dir()))
+
+
+def _mount_to_end_link(P: np.ndarray, flange_z_mm: float) -> np.ndarray:
+    """Points in the mount's CAD frame G (mm) -> arm_r_end_link (m): p_E = (-y_G, x_G, z_G - flange z)."""
+    P = np.asarray(P, float)
+    return np.c_[-P[:, 1], P[:, 0], P[:, 2] - flange_z_mm] * 1e-3
+
+
+_MOUNT_AXES = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])   # the rotation part of that map
+
+
+def mount_side_map(doc: dict, side: str) -> np.ndarray:
+    """Map of the camera mount from arm_r_end_link to arm_<side>_end_link: on the left arm the whole stack
+    is turned half a turn about the tool axis with the flange, as the scoop is. The scoop's own left map
+    is written as a mirror, which is the same thing for a scoop (it is symmetric about its mid plane) but
+    not for the mount, whose plug is off-centre. So the mirror is completed to the turn it stands for:
+    the scoop's map times the mirror in the scoop's mid plane (x of the end link)."""
+    S = tool_side_map(doc, side)
+    if np.linalg.det(S) < 0:
+        S = S @ np.diag([-1.0, 1.0, 1.0])
+    if not np.allclose(S @ [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]) or not np.isclose(np.linalg.det(S), 1.0):
+        raise ValueError(f"the scoop's left-arm map {np.diag(tool_side_map(doc, side))} is not a turn about the tool axis")
+    return S
+
+
+def _plug_boxes(P: np.ndarray, axis: np.ndarray) -> list[np.ndarray]:
+    """The plug room as convex pieces. P: the corner points of a prism that is a box, or an L of two boxes
+    (a right-angle plug: the plug body, then the cable going down), in the mount's frame; `axis`: the
+    camera's optical axis there. The L is cut at its inside corner, so no piece fills the corner."""
+    a = np.asarray(axis, float) / np.linalg.norm(axis)
+    w = np.cross([0.0, 0.0, 1.0], a)
+    w /= np.linalg.norm(w)                         # across: normal to the plane of the tool axis and the optical axis
+    F = np.c_[a, np.cross(w, a), w]                # columns: along the axis, up, across
+    Q = np.round(np.asarray(P, float) @ F, 4)
+    if len(np.unique(Q[:, 2])) != 2:
+        raise ValueError("the plug points are not a prism across the camera")
+    flat = np.unique(Q[:, :2], axis=0)
+    from scipy.spatial import ConvexHull
+
+    inside = np.setdiff1d(np.arange(len(flat)), ConvexHull(flat).vertices)
+    if len(inside) == 0:
+        groups = [Q]
+    elif len(inside) == 1:
+        # the L's inside corner: one leg lies above it, the other below; each leg is as long (along the axis)
+        # as its own points away from the corner's level, and ends at that level
+        corner = flat[inside[0]]
+        level = np.array([[corner[0], corner[1], Q[0, 2]]])
+        groups = [np.vstack([leg, np.c_[leg[:, :1], np.full(len(leg), corner[1]), leg[:, 2:]], level])
+                  for leg in (Q[Q[:, 1] > corner[1] + 1e-3], Q[Q[:, 1] < corner[1] - 1e-3])]
+    else:
+        raise ValueError("the plug points are neither a box nor an L of two boxes")
+    out = []
+    for G in groups:
+        lo, hi = G.min(axis=0), G.max(axis=0)
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        out.append(corners @ F.T)
+    return out
+
+
+def flange_mount_pieces() -> dict[str, list[np.ndarray]]:
+    """The mount's convex collision pieces in arm_r_end_link (m), by kind (MOUNT_PIECES):
+    plate: the camera plate with mast, cut along the mast at FLANGE_MOUNT["cuts_mm"];
+    head:  one hull round the slide-on cradle, its cap and the camera housing box;
+    plug:  the right-angle plug room, one box per leg of the L."""
+    import trimesh
+
+    fm = flange_mount()
+    parts, fz = fm["folder"] / "parts", fm["flange_z_mm"]
+    to_E = lambda V_mm: _mount_to_end_link(V_mm, fz)  # noqa: E731
+    plate = [to_E(V * 1e3) for V in _slabs(parts / "mast.stl", axis=0, cuts_mm=FLANGE_MOUNT["cuts_mm"])]
+    head = [to_E(np.vstack([np.asarray(trimesh.load(parts / f"{n}.stl", force="mesh").vertices, float)
+                            for n in FLANGE_MOUNT["head_parts"]]))]
+    file, key = FLANGE_MOUNT["plug_points"]
+    plug = [to_E(V) for V in _plug_boxes(np.load(parts / file)[key], fm["manifest"]["optical_axis_G"])]
+    return dict(plate=plate, head=head, plug=plug)
+
+
+def flange_mount_inertial() -> dict:
+    """Mass (kg), centre of mass and inertia tensor about it (kg m2) of the mount with camera, in
+    arm_r_end_link, and how they are made up (`parts`).
+
+    Total mass and centre of mass are the CAD's (out/checks.json, stack.mount_itself: printed parts as
+    sliced, the camera, and screws, plug and cable on the mast). The inertia is the sum of: the plate
+    with mast, the cradle and the cap as solids of their own shape at their sliced mass; the camera as a
+    uniform block the size of the housing box at the CAD's camera mass (ASSUMED: the camera has not been
+    weighed or measured); and the rest (screws, plug, cable) as a point mass at the one place that gives
+    the CAD's total centre of mass."""
+    import trimesh
+
+    fm = flange_mount()
+    parts, fz = fm["folder"] / "parts", fm["flange_z_mm"]
+    own = json.loads((fm["folder"] / "checks.json").read_text())["stack"]["mount_itself"]
+    total = float(own["total_kg"])
+    com = _mount_to_end_link(np.array([own["centre_of_mass_G"]], float), fz)[0]
+    rows = []
+    for name, stl in (("mast", "mast"), ("cradle", "cradle"), ("cap", "cap"), ("camera", "ref_housing")):
+        mesh = trimesh.load(parts / f"{stl}.stl", force="mesh")
+        mass = float(own["mass_kg"][name])
+        unit = np.asarray(mesh.moment_inertia, float) / mesh.volume * 1e-6        # per kg, about its own centre, G axes
+        rows.append((name, mass, _mount_to_end_link(np.array([mesh.center_mass]), fz)[0], mass * _MOUNT_AXES @ unit @ _MOUNT_AXES.T))
+    rest = total - sum(r[1] for r in rows)
+    if rest < -1e-9:
+        raise ValueError(f"{fm['folder'] / 'checks.json'}: the parts weigh more than the stated total")
+    if rest > 1e-6:
+        rows.append(("screws, plug, cable", rest, (total * com - sum(r[1] * r[2] for r in rows)) / rest, np.zeros((3, 3))))
+    inertia = np.zeros((3, 3))
+    for _, mass, c, I in rows:
+        d = c - com
+        inertia += I + mass * (d @ d * np.eye(3) - np.outer(d, d))
+    return dict(mass=total, com=com, inertia=inertia, parts=[dict(name=n, mass=m, com=c) for n, m, c, _ in rows])
+
+
+MOUNT_COLOURS = dict(plate=[0.95, 0.45, 0.10, 1], head=[0.20, 0.45, 0.85, 1], plug=[0.10, 0.60, 0.55, 1])
+
+
+def _add_flange_mounts(spec: mujoco.MjSpec) -> None:
+    """The stacked camera mount on both arm_*_end_link: collision pieces fmnt_<side>_<plate|head|plug>_<i>
+    and one body fmnt_<side> with its mass. The left one is the right one turned half a turn about the
+    tool axis (mount_side_map)."""
+    pieces, inr = flange_mount_pieces(), flange_mount_inertial()
+    for side in ("r", "l"):
+        R = mount_side_map(load_tool_proxy(side), side)
+        end = spec.body(f"arm_{side}_end_link")
+        for kind in MOUNT_PIECES:
+            for i, V in enumerate(pieces[kind]):
+                _add_convex(spec, end, f"{MOUNT_GEOM_PREFIX}{side}_{kind}_{i}", V @ R.T, MOUNT_COLOURS[kind])
+        _add_inertial(end, f"{MOUNT_GEOM_PREFIX}{side}".rstrip("_"), inr["mass"], R @ inr["com"], R @ inr["inertia"] @ R.T)
 
 
 def _box(body, name, center, half, rgba, group=1):
@@ -830,7 +1186,7 @@ def jib_points() -> dict[str, np.ndarray]:
     """Key points of the jib in the room frame (inches): post foot and top on its axis, and the arm's
     centre line at the post axis and above the drum centre (the arm runs on past both, see _add_jib)."""
     hp, j = HOPPER, JIB
-    dy = j["post_dy"] if j["corner"] == "front_right" else j["post_dy_rear"]
+    dy = j.get("post_dy_rear", j["post_dy"]) if j["corner"] == "rear_right" else j["post_dy"]
     post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * dy])
     return dict(post_foot=np.array([*post, HOPPER_BASE["h"]]), post_top=np.array([*post, hp["rim"] + j["post_top"]]),
                 arm_joint=np.array([*post, hp["rim"] + j["arm_joint"]]),
@@ -916,6 +1272,17 @@ def _add_floor(wb) -> None:
     floor.conaffinity = 0
 
 
+def riser_footprint() -> tuple[float, float, float, float]:
+    """x0, y0, x1, y1 of the block between the base top and the drum (inches): HOPPER_RISER["w"] wide, centred on
+    the drum in x; from its front face to its rear face, each 10 in from the drum centre when not given."""
+    hp, r = HOPPER, HOPPER_RISER
+    front = hp["cy"] - 10.0 if r["front"] is None else r["front"]
+    rear = hp["cy"] + 10.0 if r["rear"] is None else r["rear"]
+    if not (r["w"] > 0 and rear > front):
+        raise ValueError(f"the hopper riser must have a size: width {r['w']} in, front y {front} in, rear y {rear} in")
+    return (hp["cx"] - r["w"] / 2, front, hp["cx"] + r["w"] / 2, rear)
+
+
 def _add_hopper(wb, steel) -> None:
     hb = HOPPER_BASE
     _box(wb, "hopper_base",
@@ -925,9 +1292,15 @@ def _add_hopper(wb, steel) -> None:
     hp = HOPPER
     bottom_in = hp["rim"] - hp["depth"]
     # pedestal between the base top and the hopper bottom (treated as solid)
-    _box(wb, "hopper_pedestal",
-         [hp["cx"] * IN, hp["cy"] * IN, (hb["h"] + bottom_in) / 2 * IN],
-         [hp["riser_half"][0] * IN, hp["riser_half"][1] * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
+    if HOPPER_RISER == HOPPER_RISER_DEFAULT and not REV_E:   # the tracked plans' model: these lines, unchanged
+        _box(wb, "hopper_pedestal",
+             [hp["cx"] * IN, hp["cy"] * IN, (hb["h"] + bottom_in) / 2 * IN],
+             [10 * IN, 10 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
+    else:
+        x0, y0, x1, y1 = riser_footprint()
+        _box(wb, "hopper_pedestal",
+             [(x0 + x1) / 2 * IN, (y0 + y1) / 2 * IN, (hb["h"] + bottom_in) / 2 * IN],
+             [(x1 - x0) / 2 * IN, (y1 - y0) / 2 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
     floor_g = wb.add_geom()
     floor_g.name = "hopper_floor"
     floor_g.type = mujoco.mjtGeom.mjGEOM_CYLINDER
@@ -970,6 +1343,23 @@ def _add_dest_box(wb, steel) -> None:
         _box(wb, name, centre * IN, half * IN, steel if name.endswith("platform") else card)
 
 
+def bin_pivot_in() -> tuple[float, float]:
+    """The point a turned bin (SOURCE_BIN["yaw_deg"]) turns about: the middle of the w wall's outside face."""
+    sb = SOURCE_BIN
+    return (sb["x0"], sb["y0"] + sb["d"] / 2)
+
+
+def _turn_bin(wb, yaw: float) -> None:
+    """Turn the bin's floor and walls, already added square, by `yaw` about bin_pivot_in()."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    px, py = (v * IN for v in bin_pivot_in())
+    for g in wb.geoms:
+        if g.name == "bin_floor" or g.name.startswith(BIN_WALL_GEOM_PREFIX):
+            dx, dy = g.pos[0] - px, g.pos[1] - py
+            g.pos = [px + c * dx - s * dy, py + s * dx + c * dy, g.pos[2]]
+            g.quat = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
+
+
 def _add_workcell(spec: mujoco.MjSpec) -> None:
     wb = spec.worldbody
     check_layout()
@@ -994,6 +1384,8 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
         for side in BIN_WALLS:
             for name, centre, half in bin_wall_boxes(side):
                 _box(wb, name, centre * IN, half * IN, blue)
+    if sb.get("yaw_deg"):
+        _turn_bin(wb, np.deg2rad(sb["yaw_deg"]))
 
     light = wb.add_light()
     light.pos = [2.4, 1.6, 4.0]
@@ -1058,6 +1450,8 @@ def build_model() -> mujoco.MjModel:
         _add_scoops(spec)
         if CAMERA == "forearm":
             _add_forearm_cameras(spec)
+        elif CAMERA == "flange":
+            _add_flange_mounts(spec)
     # put the wheels on the floor (base_link origin sits above the wheel contact point)
     probe = spec.compile()
     base.pos = [0.0, 0.0, -_lowest_robot_point(probe)]

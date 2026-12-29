@@ -22,7 +22,7 @@ The chassis does not move during the chain; its station is part of the result.
 Rules checked at every waypoint and along every straight joint-space move between two of them:
 robot to workcell 50 mm (bin walls included, always); scoop to bin floor `Rules.floor` (the scoop is in the
 product there); camera and bracket `Rules.food` and arm links `Rules.wrist` above the product surface (only the
-scoop touches product); self clearance and
+scoop touches product), and with `Rules.adapter` set the scoop's flange adapter that far above it too; self clearance and
 coupled joint limits of ik.py; scoop to scoop 20 mm; torso tilt and waist shift; joint limits with ik.py's
 margin and shoulder j2 < 0 (by the solver's bounds); and, while loaded, the pitch inside the band of the move.
 
@@ -74,9 +74,13 @@ class Rules:
     wall_margin: float = 0.12            # lip centre to a bin wall, by the parameters alone
     com_forward: float | None = None     # cap on the centre of mass ahead of the wheel-base centre (None: not checked)
     load_kg: float = 0.0                 # product in each scoop, counted in the centre of mass
+    adapter: float | None = None         # the scoop's flange adapter above the product surface (None: not checked)
 
 
-RULES = Rules()
+# With the camera mount stacked on the flange the adapter is the lowest piece next to the plate, and the dig is
+# chosen so that it stays out of the product: checked like the camera, at 0 mm. Without the plate it is not checked
+# (the plans made that way let the bare adapter dip in by up to 11 mm when the joints do not arrive together).
+RULES = Rules(adapter=0.0) if g2_model.CAMERA == "flange" else Rules()
 
 
 @dataclass(frozen=True)
@@ -91,12 +95,44 @@ class DigParams:
     arms: str = "both"               # "both", "right" or "left"
     standoff: float | None = None    # chassis centre to the outside face of the near wall; None = try STANDOFFS
     clear_above_rim: float = 0.16    # lip above the rim at the end
+    idle: str = "above"              # one arm: the other waits "above" the bin, or "tucked": no target, from the reset pose
 
     def key(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
 
+    def written(self) -> dict:
+        """The parameters as a plan file records them: `idle` only when it is not the default, so a plan made
+        with both arms or the default idle arm is byte for byte what it was before `idle` existed. A reader
+        takes a missing `idle` as "above"."""
+        d = asdict(self)
+        if d["idle"] == "above":
+            del d["idle"]
+        return d
+
+
+# The default dig, one for all three tool sets. Why these numbers:
+# - entry at -28 deg: the peanut runs lift more the flatter the scoop enters (B at -19 lifts 81, at -25 56), but
+#   the arm link behind the bowl must stay 10 mm above the product (Rules.wrist). With an 80 mm deep lip -20 breaks
+#   that at once and -25 by 1 to 2 mm when the joints do not arrive together; -28 is the flattest pitch tried
+#   that keeps it in both arrival profiles;
+# - depth 80 mm: about 2.5 pieces more per mm, limited by the same wrist rule;
+# - push 140 mm: the long push of the best peanut stroke (U20b);
+# - exit at -20 deg: leaving at -20 keeps most of the load (A 51 of 65, B 40 of 55), -30 loses more.
+DEFAULT_DIG = dict(entry_x=0.45, entry_y=0.0, entry_pitch_deg=-28.0, depth=0.08, push=0.14, exit_pitch_deg=-20.0)
+if g2_model.CAMERA == "flange":
+    # With the camera mount stacked on the flange the plate is the lowest part behind the bowl: at -28 deg and
+    # 80 mm it is 49.7 mm above the product in the push when the joints do not arrive together (50 needed), and the
+    # adapter under it dips in. The plate rises about 6 mm and the adapter 4.5 mm per degree of entry pitch. -40 is
+    # the flattest entry of those tried (-28 to -40, depth 50 to 100 mm) that keeps the full depth with the plate
+    # 60 mm and the adapter 1 mm above the product in both arrival profiles; estimated cost about a quarter of
+    # the load (entry pitch is worth about 3 pieces per degree, depth 2.5 per mm in the peanut runs).
+    DEFAULT_DIG["entry_pitch_deg"] = -40.0
 
 STANDOFFS = (0.445, 0.50, 0.56)      # tried in this order when DigParams.standoff is None
+# How often a move of the dig that breaks a rule is halved. With the camera mount on the flange once more: the plate
+# and the adapter ride low over the product in the push, where the torso joints move far, and a move must be short
+# for them to stay up when the joints do not arrive together.
+REFINE_DEPTH = 3 if g2_model.CAMERA == "flange" else 2
 
 
 @dataclass(frozen=True)
@@ -138,6 +174,7 @@ class Ctx:
     plane: tuple | None = None           # ((nx, ny, nz), c): every robot point keeps Rules.env behind n . p <= c
     loaded: tuple[str, ...] = ()         # sides whose scoop carries product
     band: dict | None = None             # side -> (pitch_min, pitch_max) to keep along a move
+    idle: tuple[str, ...] = ()           # sides whose scoop does not dig: it stays Rules.food above the product
 
 
 def profiles(qa: dict, qb: dict, n: int):
@@ -181,7 +218,7 @@ class Rig:
             getattr(g2_model, n).clear()
             getattr(g2_model, n).update(copy.deepcopy(d))
         if g2_model.HAS_GRIPPER:
-            raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm)")
+            raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm or flange)")
         if bin_height_in is not None:
             g2_model.SOURCE_BIN["h"] = float(bin_height_in)
         if bin_size_in is not None:
@@ -202,7 +239,10 @@ class Rig:
         self.gname = lambda g: name(g) or m.body(m.geom_bodyid[g]).name    # noqa: E731
         robot, env = chk.robot_geoms, chk.env_geoms
         self.tool = {s: [g for g in robot if name(g).startswith(f"{ik.TOOL_GEOM}{s}_")] for s in "rl"}
-        self.cam = {s: [g for g in robot if name(g).startswith(f"{ik.CAMERA_GEOM}{s}_")] for s in "rl"}
+        # the camera with what holds it, on the forearm or on the flange: under the product rule Rules.food
+        self.cam = {s: [g for g in robot if name(g).startswith((f"{ik.CAMERA_GEOM}{s}_", f"{ik.MOUNT_GEOM}{s}_"))]
+                    for s in "rl"}
+        self.adapter = [g for s in "rl" for g in self.tool[s] if name(g) == f"{ik.TOOL_GEOM}{s}_mount"]
         tools = set(self.tool["r"] + self.tool["l"])
         self.bail_geoms = [g for g in env if name(g).startswith(g2_model.BAIL_GEOM_PREFIX)]
         # the arm links proper: under the product rule (Rules.wrist), as the camera is under Rules.food
@@ -220,6 +260,8 @@ class Rig:
         self.base_body = m.body("base_link").id
         self.wheel_bodies = [b for b in range(m.nbody) if "wheel" in m.body(b).name]
         self.tool_body = {s: int(m.geom_bodyid[self.tool[s][0]]) for s in "rl"}
+        self.flange = ik.has_flange_camera(m)
+        self.wrist_adr = {n: int(m.jnt_qposadr[m.joint(n).id]) for n in ik.WRIST_J7 + ik.ELBOW_J4}
 
     # ---- numbers read back from the model ---------------------------------------------------------------------
     def _workcell(self) -> dict:
@@ -359,6 +401,13 @@ class Rig:
                            "camera or bracket above the product surface")
             out["wrist"] = (min(cutoff, self.low_point(self.link_geoms, box) - ctx.surface_z), R.wrist,
                             "arm link above the product surface")
+            if R.adapter is not None:
+                out["adapter"] = (min(cutoff, self.low_point(self.adapter, box) - ctx.surface_z), R.adapter,
+                                  "scoop adapter above the product surface")
+        if ctx.surface_z is not None and ctx.idle:
+            wc = self.wc
+            low = self.low_point([g for s in ctx.idle for g in self.tool[s]], (*wc["bin_x"], *wc["bin_y"]))
+            out["idle"] = (min(cutoff, low - ctx.surface_z), R.food, "idle scoop above the product surface")
         if self.bin_bottom is not None:
             out["floor"] = (min(cutoff, self.low_point(self.tool["r"] + self.tool["l"]) - self.bin_bottom), R.floor,
                             "scoop above the raised bin bottom")
@@ -375,6 +424,10 @@ class Rig:
         if R.com_forward is not None:
             out.append(("com", self.com()["forward"], R.com_forward))
         return out
+
+    def wrist_excess(self) -> float:
+        """rad the wrist roll of the posture last set is beyond what the camera mount allows (ik.wrist_excess)."""
+        return ik.wrist_excess(self.model, {n: float(self.data.qpos[a]) for n, a in self.wrist_adr.items()})
 
     # ---- solve ------------------------------------------------------------------------------------------------
     def solve(self, base: dict, targets: dict[str, ArmTarget], seed: dict, free: tuple[str, ...], ctx: Ctx,
@@ -627,10 +680,12 @@ def check_params(p: DigParams, rig: Rig) -> Refusal | None:
     bad = lambda detail, v=None, req=None: Refusal("parameters", "parameters", detail, v, req)   # noqa: E731
     if p.arms not in ("both", "right", "left"):
         return bad(f"arms must be both, right or left, not {p.arms!r}")
+    if p.idle not in ("above", "tucked"):
+        return bad(f"idle must be above or tucked, not {p.idle!r}")
     if not -45.0 <= p.entry_pitch_deg <= -10.0:
         return bad("entry pitch must be -45 to -10 deg (nose down)", p.entry_pitch_deg, -10.0)
-    if not -30.0 <= p.exit_pitch_deg <= 0.0:
-        return bad("exit pitch must be -30 to 0 deg", p.exit_pitch_deg, 0.0)
+    if not -30.0 <= p.exit_pitch_deg <= 10.0:       # above 0: the scoop curls up past level while still in the product
+        return bad("exit pitch must be -30 to 10 deg", p.exit_pitch_deg, 10.0)
     if p.exit_pitch_deg < p.entry_pitch_deg:
         return bad("exit pitch below the entry pitch: the scoop would turn nose down with its load",
                    p.exit_pitch_deg, p.entry_pitch_deg)
@@ -710,12 +765,14 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
 
     def targets(pts: dict, pitch: dict) -> dict:
         tg = {s: ArmTarget(_world(rig, base, s, pts[s], y_bin, p.arms), pitch[s]) for s in active}
-        for s in idle:      # the idle arm waits above the bin at its carry pitch
+        for s in (idle if p.idle == "above" else ()):      # the idle arm waits above the bin at its carry pitch
             lat = LAT if s == "l" else -LAT
             tg[s] = ArmTarget((wc["bin_x"][0] + 0.35, base_y + lat, rim + 0.20), carry[s], hold=True)
         return tg
 
     def solve(tg: dict, seed: dict, ctx: Ctx) -> dict:
+        if idle and p.idle == "tucked":      # no target: it starts folded and moves only as the solver and rules take it
+            return rig.solve(base, tg, seed, active + idle, ctx)
         return rig.solve_arms(base, tg, seed, ctx, lead, mirror)
 
     wps: list[dict] = []
@@ -731,7 +788,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     def band(pa: dict, pb: dict, sides) -> dict:
         return {s: (min(pa[s], pb[s]) - R.load_band_deg, max(pa[s], pb[s]) + R.load_band_deg) for s in sides}
 
-    dig_ctx = Ctx(dig=True, surface_z=zs)
+    dig_ctx = Ctx(dig=True, surface_z=zs, idle=idle)
     ep = {s: p.entry_pitch_deg for s in active}
     xp = {s: p.exit_pitch_deg for s in active}
 
@@ -742,7 +799,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     for sd in (seeds or seed_names(rig)):
         seed = seed_q(sd) if isinstance(sd, str) else {**seed_q(f"lift{tag}"), **sd}
         for s in idle:
-            seed.update({n: seed_q(f"lift{tag}")[n] for n in ARMS[s]})
+            seed.update({n: (seed_q(f"lift{tag}") if p.idle == "above" else ik.RESET_POSE)[n] for n in ARMS[s]})
         q = solve(tg_push, seed, dig_ctx)
         rep = rig.report(q, tg_push, dig_ctx, "PUSH")
         if q_push is None or (rep["refusal"] is None and rep_push["refusal"] is not None):
@@ -814,7 +871,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
         if abs(p.exit_pitch_deg - max(cp.values())) < 1e-9 and level >= rim:
             turned_up = []
             break
-        ctx_up = Ctx(dig=True, surface_z=zs)
+        ctx_up = Ctx(dig=True, surface_z=zs, idle=idle)
         legs = [("TURN_UP", {s: _steps(np.array([u_now[s], z_now[s]]),
                                        _turned(np.array([u_now[s], z_now[s]]), rig.tools[s]["pivot"], xp[s], cp[s]),
                                        xp[s], cp[s], 0.10, 8.0) for s in active}, ctx_up, True)]
@@ -842,14 +899,14 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     top = rim + p.clear_above_rim
     if min(v[1] for v in lip_now.values()) < top - 1e-6:
         legs = [("CLEAR", {s: _steps(lip_now[s], np.array([lip_now[s][0], top]), cp[s], cp[s], 0.10, 8.0)
-                           for s in active}, Ctx(dig=True, surface_z=zs), True)]
+                           for s in active}, Ctx(dig=True, surface_z=zs, idle=idle), True)]
         more, ref = chain(wps[-1]["q"], legs)
         wps += more
         if ref is not None:
             return fail(ref)
     wps[-1]["name"] = "CLEAR"
 
-    # 4. every move between neighbours; a move that breaks a rule gets a waypoint in its middle (twice at most)
+    # 4. every move between neighbours; a move that breaks a rule gets a waypoint in its middle (REFINE_DEPTH times at most)
     def move_ctx(a: dict, b: dict) -> Ctx:
         pa, pb = ({s: w["targets"][s].pitch_deg for s in active} for w in (a, b))
         loaded = a["loaded"] and b["loaded"]
@@ -861,7 +918,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
         mv = rig.move(a["q"], b["q"], move_ctx(a, b), stage, moves_n)
         if mv["refusal"] is None:
             return [{**b, "move": {k: v for k, v in mv.items() if k != "refusal"}}], None
-        if depth >= 2:
+        if depth >= REFINE_DEPTH:
             return [], mv["refusal"]
         tg = {s: ArmTarget(tuple(0.5 * (np.array(a["targets"][s].lip) + np.array(b["targets"][s].lip))),
                            0.5 * (a["targets"][s].pitch_deg + b["targets"][s].pitch_deg), b["targets"][s].hold)
@@ -896,7 +953,8 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
             w["name"] = stage
             start = i + 1
     moves = [w["move"] for w in wps[1:]]
-    lows = {k: min(m[k] for m in moves if k in m) for k in ("env_m", "self_m", "scoops_m", "food_m", "wrist_m")}
+    lows = {k: min(m[k] for m in moves if k in m) for k in ("env_m", "self_m", "scoops_m", "food_m", "wrist_m")
+            + (("adapter_m",) if R.adapter is not None else ())}
     lip_end = {s: keys[s]["push"] for s in active}
     summary = dict(standoff=standoff, waypoints=len(wps), turn_up_lip_below_rim=round(rim - turn_up_z, 3),
                    deepest_lip_below_rim=round(rim - min(float(v[1]) for v in lip_end.values()), 3),
@@ -929,6 +987,63 @@ def prune(rig: Rig, wps: list[dict], active: tuple[str, ...], n: int = 25) -> li
         out.append(wps[j])
         i = j
     return out
+
+
+PATH_TOL = (0.004, 0.8)    # m, deg: how far a joined dig move may take the bowl from the path of the pieces it replaces
+
+
+def bowl_poses(rig: Rig, qa: dict, qb: dict, step: float = 0.001) -> np.ndarray:
+    """The bowls along the in-step move qa -> qb, a posture every `step` rad of the joint that travels most: rows
+    of (lip x, y, z in m, floor pitch in deg) for the right scoop, then the same four for the left."""
+    keys = [k for k in qb if k in qa]
+    far = max(abs(qb[k] - qa[k]) for k in keys)
+    rows = []
+    for t in np.linspace(0.0, 1.0, int(np.clip(np.ceil(far / step) + 1, 3, 801))):
+        rig.set({k: qa[k] + t * (qb[k] - qa[k]) for k in keys})
+        rows.append([v for s in "rl" for v in (*rig.bowl(s)[0], rig.pitch_deg(s))])
+    return np.array(rows)
+
+
+def path_deviation(new: np.ndarray, old: np.ndarray, tol: tuple[float, float] = PATH_TOL) -> dict:
+    """How far the bowl path `new` is from the path `old` (rows as bowl_poses gives them), both ways: every pose
+    of one is matched with the pose of the other that is nearest in lip position and pitch together (each
+    counted against its tolerance), per scoop. lip_m and pitch_deg are the largest of the matched pairs; `within`
+    says that every pose of either path has one of the other inside both tolerances."""
+    lip = pitch = share = 0.0
+    for c in (0, 4):
+        dp = np.linalg.norm(new[:, None, c:c + 3] - old[None, :, c:c + 3], axis=2)
+        da = np.abs(new[:, None, c + 3] - old[None, :, c + 3])
+        d = np.maximum(dp / tol[0], da / tol[1])
+        for axis in (0, 1):
+            j = np.argmin(d, axis=axis)
+            pick = (j, np.arange(d.shape[1])) if axis == 0 else (np.arange(d.shape[0]), j)
+            lip, pitch, share = max(lip, float(dp[pick].max())), max(pitch, float(da[pick].max())), max(share, float(d[pick].max()))
+    return dict(lip_m=lip, pitch_deg=pitch, within=bool(share <= 1.0))
+
+
+def prune_pieces(rig: Rig, qs: list[dict], fixed: list[bool], joined_ok, tol: tuple[float, float] = PATH_TOL) -> tuple[list[int], dict]:
+    """Drop waypoints of the chain qs one piece at a time: from each kept waypoint the move goes straight to the
+    farthest later one for which (1) no waypoint between them is `fixed`, (2) the bowls of the joined move stay
+    within `tol` of the path through the waypoints it leaves out (path_deviation) and (3) joined_ok(i, k) holds
+    (the caller's move check). Where no joined move passes, the chain keeps its next waypoint: one piece that
+    cannot be joined costs nothing elsewhere.
+
+    Returns the indices kept and the largest deviation of the joined moves (lip_m, pitch_deg)."""
+    pieces = [bowl_poses(rig, a, b) for a, b in zip(qs[:-1], qs[1:])]
+    kept, worst, i = [0], dict(lip_m=0.0, pitch_deg=0.0), 0
+    while i < len(qs) - 1:
+        k = i + 1
+        while k < len(qs) - 1 and not fixed[k]:
+            k += 1                                   # the farthest waypoint a move from i may go to
+        while k > i + 1:
+            dev = path_deviation(bowl_poses(rig, qs[i], qs[k]), np.vstack(pieces[i:k]), tol)
+            if dev["within"] and joined_ok(i, k):
+                worst = {n: max(worst[n], dev[n]) for n in worst}
+                break
+            k -= 1
+        kept.append(k)
+        i = k
+    return kept, worst
 
 
 def _on_line(a: dict, b: dict, c: dict, side: str, tol: float) -> bool:

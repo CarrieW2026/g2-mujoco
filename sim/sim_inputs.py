@@ -110,7 +110,8 @@ def main() -> int:
     if op["kind"] == "hopper":
         hb, hp = g2_model.HOPPER_BASE, g2_model.HOPPER
         p(row("Hopper base", f"lower-left ({hb['x0']}, {hb['y0']}), {hb['w']} x {hb['d']}, H {hb['h']}"))
-        p(row("Riser box under the drum", f"{2 * hp['riser_half'][0]:g} x {2 * hp['riser_half'][1]:g}"))
+        x0, y0, x1, y1 = g2_model.riser_footprint()
+        p(row("Riser box under the drum", f"{x1 - x0:g} x {y1 - y0:g}, x {x0:g} to {x1:g}, y {y0:g} to {y1:g}"))
         p(row("Above the hopper", f"bail {'on' if g2_model.BAIL['on'] else 'off'}, jib {'on' if g2_model.JIB['on'] else 'off'} "
               "(sizes are estimates from the old site description)"))
         if g2_model.BAIL["on"]:
